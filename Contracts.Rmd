@@ -1,0 +1,266 @@
+---
+title: "MLB Contract Analysis"
+author: "Jordan Harris"
+date: "2025-09-23"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+# Set the graphical theme
+ggplot2::theme_set(ggplot2::theme_light())
+
+
+pacman::p_load(
+  readxl,
+  writexl,
+  dplyr,
+  tidyverse,
+  fixest,
+  modelsummary,
+  xgboost,
+  Metrics,
+  ggplot2,
+  caret
+)
+```
+
+
+
+```{r data-input}
+batting <- read_csv("Batting.csv", show_col_types = FALSE)
+players <- read_csv("People.csv", show_col_types = FALSE)
+pitching <- read_csv("Pitching.csv", show_col_types = FALSE)
+salaries <- read_csv("Salaries.csv", show_col_types = FALSE)
+awards <- read_csv("AwardsPlayers.csv", show_col_types = FALSE)
+```
+
+## Caveats
+
+- Salary data only goes from 1985 to 2016  
+- Hitting data does not include advanced sabermetrics  
+- Player data does not include WAR
+- Does not account for defensive stats
+- Does not include pitchers
+```{r data cleaning}
+
+temp <- merge(x = batting, y = salaries,
+                   by = c("playerID", "yearID", "teamID", "lgID"),
+                   all.x = TRUE)
+
+hitter_salaries <- merge(x = temp, y = players,
+                         by = "playerID",
+                         all.x = TRUE)
+
+hitter_salaries <- merge(x=hitter_salaries, y = awards,
+                         by = c("playerID", "yearID", "lgID"),
+                         all.x = TRUE)
+hitter_salaries <- hitter_salaries %>% 
+  mutate(bats = as.factor(bats),
+         throws = as.factor(throws),
+         awardID = as.factor(awardID))
+```
+## Regression Insights
+- Home runs and walks are highly valued
+- Strikeouts reduce a player's value
+- Righties earn more than lefties?
+- Awards like Triple Crown and Gold Glove are highly valued
+- Adding fixed effects helped the model and give a better approximation of the "true" effects these variables have
+```{r hitter regression}
+hitter_salaries <- hitter_salaries %>% 
+  mutate(fullname = paste(hitter_salaries$nameFirst, hitter_salaries$nameLast, sep = " ")) %>% 
+  select(fullname, salary, yearID, teamID, lgID, G, AB, R, H, '2B', '3B', HR, RBI, CS, BB, SO, IBB, HBP, SH, SF, GIDP,  bats, throws, awardID)
+
+hitter_reg <- lm(salary ~ HR + BB + SO + bats + throws + awardID, data = hitter_salaries)
+
+
+hitter_reg_fe <- feols(salary ~ HR + BB + SO + bats + throws + awardID | yearID + teamID + lgID, 
+      data = hitter_salaries)
+
+modelsummary(list("OLS"=hitter_reg,
+                 "Year+Team+League Fixed Effects" = hitter_reg_fe),
+            stars=TRUE,
+            gof_omit = "IC|Log|F|Adj|Within")
+```
+## Future additions
+
+- WAR for players
+- MVP flag
+- Plat/Gold glove flag
+- World series win flag
+- Over 90 wins flag
+- Pennant flag
+```{r machine-learning, results='hide'}
+hitter_clean <- hitter_salaries
+
+
+data_model <- hitter_clean %>%
+  select(salary, HR, BB, SO, GIDP, RBI, bats, throws, awardID, H, `2B`, `3B`, AB, SF, HBP) %>%
+  mutate(across(everything(), as.numeric),
+         bats = as.integer(as.factor(bats)),
+         throws = as.integer(as.factor(throws)),
+         awardID = as.integer(as.factor(awardID)),
+         `1B` = H - (`2B` + `3B` + HR),
+         SLG = (`1B` + 2*`2B` + 3*`3B` + 4*HR)/AB,
+         OBP = (H + BB + HBP) / (AB + BB + HBP + SF),
+         OPS = OBP + SLG) %>%
+  na.omit()
+
+
+
+# Separate predictors and target
+y <- data_model$salary
+x_matrix <- as.matrix(data_model %>% select(-salary))
+
+
+xgb_model <- xgboost(
+  data = x_matrix,
+  label = y,
+  nrounds = 500,
+  objective = "reg:squarederror",
+  eta = 0.35,
+  max_depth = 10,
+  gamma = 5
+)
+
+
+# Predictions
+y_pred <- predict(xgb_model, x_matrix)
+
+# Compare to actuals
+results <- data.frame(
+  Actual = y,
+  Predicted = y_pred
+)
+
+```
+
+
+```{r}
+# Evaluation metrics
+rmse_val <- rmse(results$Actual, results$Predicted)
+mae_val  <- mae(results$Actual, results$Predicted)
+r2_val   <- 1 - sum((results$Actual - results$Predicted)^2) / 
+                 sum((results$Actual - mean(results$Actual))^2)
+
+cat("RMSE:", rmse_val, "\n")
+cat("MAE:", mae_val, "\n")
+cat("R²:", r2_val, "\n")
+```
+## Insights
+
+<p>Without splitting up the data into training and test sets the model does a pretty good job of predicting but this a bit misleading</p>
+
+```{r}
+# Plot Actual vs Predicted
+ggplot(results, aes(x = Actual, y = Predicted)) +
+  geom_point(alpha = 0.6) +
+  geom_abline(slope = 1, intercept = 0, color = "red") +
+  theme_minimal() +
+  labs(title = "Actual vs Predicted",
+       x = "Actual Salary",
+       y = "Predicted Salary")
+```
+
+```{r, results='hide'}
+# Convert to DMatrix (required for xgb.cv)
+dtrain <- xgb.DMatrix(data = x_matrix, label = y)
+
+# Run cross-validation
+set.seed(123)  # for reproducibility
+cv_model <- xgb.cv(
+  data = dtrain,
+  nrounds = 500,
+  nfold = 5,                     # 5-fold cross-validation
+  objective = "reg:squarederror",
+  eta = 0.1,                     # smaller learning rate
+  max_depth = 6,                 # more reasonable depth
+  subsample = 0.8,
+  colsample_bytree = 0.8,
+  metrics = c("rmse", "mae"),
+  early_stopping_rounds = 20,    # stop if no improvement
+  verbose = 1
+)
+
+# Best number of rounds
+best_nrounds <- cv_model$best_iteration
+cat("Best nrounds:", best_nrounds, "\n")
+
+# CV summary (last row has test error)
+tail(cv_model$evaluation_log, 1)
+```
+```{r}
+set.seed(123)
+
+k <- 5  # number of folds
+n <- nrow(x_matrix)
+folds <- sample(rep(1:k, length.out = n))
+
+# Placeholder for predictions
+oof_preds <- numeric(n)
+
+# Run CV
+for (i in 1:k) {
+  train_idx <- which(folds != i)
+  test_idx  <- which(folds == i)
+  
+  dtrain <- xgb.DMatrix(data = x_matrix[train_idx, ], label = y[train_idx])
+  dtest  <- xgb.DMatrix(data = x_matrix[test_idx, ], label = y[test_idx])
+  
+  
+  model <- xgboost(
+    data = dtrain,
+    nrounds = 1000,
+    early_stopping_rounds = 20,
+    objective = "reg:squarederror",
+    eta = 0.05,
+    max_depth = 10,
+    subsample = 0.5,
+    colsample_bytree = 0.8,
+    verbose = 0
+  )
+  
+  # Store predictions for the test fold
+  oof_preds[test_idx] <- predict(model, dtest)
+}
+
+# Compute overall metrics
+rmse_val <- rmse(y, oof_preds)
+mae_val  <- mae(y, oof_preds)
+R2_val   <- 1 - sum((y - oof_preds)^2) / sum((y - mean(y))^2)
+
+cat("OOF RMSE:", rmse_val, "\n")
+cat("OOF MAE:", mae_val, "\n")
+cat("OOF R²:", R2_val, "\n")
+```
+
+
+## Insights
+<p>After properly cross validating we can see a more accurate picture of how the model performs. So far, its not amazing but a good start. By adding in additional data I think it's performance can be greatly improved. The predictions are better for salaries higher than a million dollars. A potential reason for this could associated with the difficultly of evaluating newer players with low salaries. Due to extremes of underperforming or overperforming, the actual salary may not match up to their batting performance in that given year. </p>
+<p>**Why cross-validate?**</p>
+<p>By cross validating we can ensure the model is actually good at predicting, not just remembering the values</p>
+```{r}
+# Optional: scatter plot of Actual vs Predicted
+ggplot(data.frame(Actual = y, Predicted = oof_preds), aes(x = Actual, y = Predicted)) +
+  geom_point(alpha = 0.6) +
+  geom_abline(slope = 1, intercept = 0, color = "red") +
+  theme_minimal() +
+  labs(title = "Actual vs Predicted (Out-of-Fold CV)",
+       x = "Actual Salary",
+       y = "Predicted Salary")
+
+```
+
+
+## Most Important Features
+<p>Shows features with greatest predictive strength</p>
+```{r}
+importance_matrix <- xgb.importance(feature_names = colnames(x_matrix), model = model)
+xgb.plot.importance(importance_matrix, top_n = 10)
+```
+
+
+```{r}
+xgb.save(model, "MLBContracts_v1.model")
+```
+
